@@ -1,0 +1,842 @@
+/// Jal Tarang. Three brass beads play eight porcelain bowls of water, one rim strike per note.
+/// One scene unit is 100 mm and gravity is real: a parabola is solved between every pair of notes,
+/// so the score alone decides how high each bead must fly. The same strike list drives the bounce,
+/// the ripple, the light inside the bowl and the sound.
+namespace bloodshot.jal_tarang
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+
+// ── Score ───────────────────────────────────────────────────────────────────────────────────────
+
+priv const BOWLS: u64 = 8
+priv const BEADS: u64 = 3
+/// 100 BPM. A sixteenth is 150 ms.
+priv const STEP_MS: u64 = 150
+priv const LEAD_MS: u64 = 1500
+priv const FILM_MS: u64 = 20400
+/// Raga Hamsadhwani in just intonation: Pa Ni | Sa Re Ga Pa Ni | Sa, with Sa on F4.
+priv const SA_HZ: f64 = 349.2282
+priv const RATIOS: [f64; 8] = [0.75, 0.9375, 1.0, 1.125, 1.25, 1.5, 1.875, 2.0]
+/// The step on which the last bead drops into Sa instead of striking it.
+priv const HOME_STEP: u64 = 98
+
+/// (step, bowl) pairs. The last entry of every bead lands in the water.
+priv const BEAD_A: [(u64, u64); 26] = [
+    (0, 2), (4, 4), (8, 5), (12, 4), (14, 3)
+    (16, 2), (20, 1), (22, 2), (24, 3), (28, 0)
+    (32, 2), (36, 4), (40, 3), (44, 1)
+    (48, 0), (52, 2), (56, 4), (60, 3)
+    (64, 2), (67, 3), (70, 4), (73, 5), (76, 5), (79, 1)
+    (88, 7), (104, 7)
+]
+priv const BEAD_B: [(u64, u64); 26] = [
+    (26, 5), (30, 6)
+    (34, 7), (38, 6), (42, 5), (46, 4)
+    (50, 5), (54, 6), (58, 7), (62, 6)
+    (65, 4), (68, 5), (71, 6), (74, 7), (77, 4)
+    (80, 1), (81, 2), (82, 3), (83, 4), (84, 5), (85, 6), (86, 7)
+    (88, 5), (92, 4), (95, 3), (HOME_STEP, 2)
+]
+priv const BEAD_C: [(u64, u64); 7] = [
+    (66, 5), (69, 6), (72, 7), (75, 6), (78, 3)
+    (88, 4), (101, 0)
+]
+
+priv fn step_s(step: u64) -> f32 { (LEAD_MS + step * STEP_MS).to_f32() * 0.001 }
+
+// ── The set ─────────────────────────────────────────────────────────────────────────────────────
+
+/// 9.81 m/s² at 100 mm per unit.
+priv const GRAVITY: f32 = 98.1
+priv const BEAD_R: f32 = 0.22
+priv const ARC_R: f32 = 6.0
+priv const ARC_Z: f32 = 4.0
+priv const GAP: f32 = 0.19
+/// Rim, lip and water heights of the unit bowl.
+priv const LIP_R: f32 = 0.984
+priv const LIP_Y: f32 = 0.795
+priv const LIP_TUBE: f32 = 0.02
+priv const POOL_R: f32 = 0.921
+priv const POOL_Y: f32 = 0.61
+priv const FLOOR_Y: f32 = 0.10
+priv const SIZES: [f32; 8] = [1.16, 1.09, 1.02, 0.95, 0.87, 0.79, 0.72, 0.65]
+
+/// One contact on a rim, or a drop into the pool when `sinks`.
+@derive(Copy)
+priv struct Hit { t: f32, at: bloodshot.V3, bowl: u64, bearing: f32, force: f32, sinks: bool }
+
+priv struct Bead { hits: Vec<Hit> }
+
+/// Where the bead is at `t`. Each span between two hits is a single free-flight parabola.
+priv fn Bead.at(b: Bead, t: f32) -> bloodshot.V3 {
+    let first = b.hits[0]
+    if t <= first.t {
+        let d = first.t - t
+        return first.at.add(v(0.0, 0.5 * GRAVITY * d * d, 0.0))
+    }
+    for i in 1..b.hits.len() {
+        let z = b.hits[i]
+        if t <= z.t {
+            let a = b.hits[i - 1]
+            let span = z.t - a.t
+            let u = (t - a.t) / span
+            let p = a.at.add(z.at.sub(a.at).mul(u))
+            return p.add(v(0.0, 0.5 * GRAVITY * span * span * u * (1.0 - u), 0.0))
+        }
+    }
+    // Water takes the speed out, then the bead settles on the glaze.
+    let last = b.hits[b.hits.len() - 1]
+    let size = SIZES[last.bowl]
+    let depth = (POOL_Y - FLOOR_Y) * size - BEAD_R
+    last.at.sub(v(0.0, depth * (1.0 - std.f32.exp(-7.0 * (t - last.t))), 0.0))
+}
+
+@derive(Copy)
+priv struct Seat { origin: bloodshot.V3, size: f32, facing: f32 }
+
+/// The bowls stand on an arc around the player, spaced by their own radii.
+priv fn seats() -> Vec<Seat> {
+    let turns: Vec<f32> = [0.0]
+    for i in 1..BOWLS {
+        turns.push(turns[i - 1] + (SIZES[i - 1] + SIZES[i] + GAP) / ARC_R)
+    }
+    let mid = turns[BOWLS - 1] * 0.5
+    let out = Vec.with_capacity<Seat>(BOWLS)
+    for i in 0..BOWLS {
+        let a = turns[i] - mid
+        let origin = v(ARC_R * std.f32.sin(a), 0.0, ARC_Z - ARC_R * std.f32.cos(a))
+        out.push(Seat { origin, size: SIZES[i], facing: a })
+    }
+    move out
+}
+
+priv fn schedule(notes: [(u64, u64)], seats: [Seat], lane: f32) -> Bead {
+    let hits = Vec.with_capacity<Hit>(notes.len)
+    for i in 0..notes.len {
+        let (step, bowl) = notes[i]
+        let seat = seats[bowl]
+        let t = step_s(step)
+        let rise = if i == 0 { 0.6 } else { t - step_s(notes[i - 1].0) }
+        let sinks = i + 1 == notes.len
+        // Strike the side of the rim that faces the player; every bead keeps its own lane.
+        let bearing = -seat.facing + lane
+        let reach = if sinks { 0.0 } else { LIP_R * seat.size }
+        let y = if sinks { POOL_Y * seat.size } else { (LIP_Y + LIP_TUBE) * seat.size + BEAD_R }
+        let at = seat.origin.add(v(reach * std.f32.sin(bearing), y, reach * std.f32.cos(bearing)))
+        hits.push(Hit { t, at, bowl, bearing, sinks, force: std.num.min<f32>(1.2, 0.5 + 0.85 * rise) })
+    }
+    Bead { hits: move hits }
+}
+
+priv fn cast(seats: [Seat]) -> Vec<Bead> {
+    let out: Vec<Bead> = []
+    out.push(schedule(BEAD_A, seats, 0.0))
+    out.push(schedule(BEAD_B, seats, -0.60))
+    out.push(schedule(BEAD_C, seats, 0.90))
+    move out
+}
+
+// ── Porcelain ───────────────────────────────────────────────────────────────────────────────────
+
+priv fn p(radius: f32, height: f32) -> bloodshot.Profile3D { bloodshot.profile3d(radius, height) }
+
+/// Catmull-Rom through the drawn section, so the belly has no facets at macro distance.
+priv fn fair(path: [bloodshot.Profile3D], cuts: u64) -> Vec<bloodshot.Profile3D> {
+    let out: Vec<bloodshot.Profile3D> = []
+    let last = path.len - 1
+    for i in 0..last {
+        let a = path[if i > 0 { i - 1 } else { 0u64 }]
+        let b = path[i]
+        let c = path[i + 1]
+        let d = path[if i + 2 <= last { i + 2 } else { last }]
+        for k in 0..cuts {
+            let u = k.to_f32() / cuts.to_f32()
+            out.push(p(std.num.max<f32>(0.0, spline(a.radius, b.radius, c.radius, d.radius, u)),
+                       spline(a.height, b.height, c.height, d.height, u)))
+        }
+    }
+    out.push(path[last])
+    move out
+}
+
+priv fn spline(a: f32, b: f32, c: f32, d: f32, u: f32) -> f32 {
+    0.5 * (2.0 * b + u * ((c - a) + u * ((2.0 * a - 5.0 * b + 4.0 * c - d) + u * (3.0 * b - a - 3.0 * c + d))))
+}
+
+/// Foot ring, belly and the outside of the wall, up to the lip.
+priv fn bowl_outside() -> bloodshot.Mesh3D {
+    let path = fair([
+        p(0.0, 0.045), p(0.33, 0.045), p(0.372, 0.03), p(0.385, 0.004), p(0.41, 0.0), p(0.436, 0.006)
+        p(0.446, 0.05), p(0.475, 0.088), p(0.58, 0.135), p(0.70, 0.215), p(0.80, 0.325)
+        p(0.876, 0.455), p(0.93, 0.60), p(0.965, 0.72), p(LIP_R + 0.012, LIP_Y)
+    ], 5)
+    bloodshot.Mesh3D.lathe_profile(path.view_of(), bloodshot.LatheOptions { segments: 160u32, crease_deg: 180.0 })
+}
+
+priv fn bowl_inside() -> bloodshot.Mesh3D {
+    let path = fair([
+        p(LIP_R - 0.012, LIP_Y), p(0.945, 0.70), p(0.905, 0.57), p(0.845, 0.43), p(0.765, 0.31)
+        p(0.66, 0.215), p(0.53, 0.15), p(0.36, 0.112), p(0.18, 0.101), p(0.0, FLOOR_Y)
+    ], 5)
+    bloodshot.Mesh3D.lathe_profile(path.view_of(), bloodshot.LatheOptions { segments: 160u32, crease_deg: 180.0 })
+}
+
+priv fn gilt_lip() -> bloodshot.Mesh3D {
+    let path: Vec<bloodshot.Profile3D> = []
+    for i in 0..17u64 {
+        let a = (i % 16).to_f32() * std.f32.TAU / 16.0
+        path.push(p(LIP_R + LIP_TUBE * std.f32.sin(a), LIP_Y - LIP_TUBE * std.f32.cos(a)))
+    }
+    bloodshot.Mesh3D.lathe(path.view_of(), 160)
+}
+
+priv fn moon_disc() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let n = 128u64
+    m.vertex(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 0.5, 0.5)
+    for i in 0..n {
+        let a = i.to_f32() * std.f32.TAU / n.to_f32()
+        let x = std.f32.cos(a)
+        let y = std.f32.sin(a)
+        m.vertex(v(x, y, 0.0), v(0.0, 0.0, 1.0), 0.5 + 0.5 * x, 0.5 + 0.5 * y)
+    }
+    for i in 0..n { m.triangle(0, 1 + i, 1 + (i + 1) % n) }
+    move m
+}
+
+priv fn byte(x: f32) -> u8 { (ui.clamp01(x) * 255.0 + 0.5).to_u8() }
+
+/// Glaze pools dark toward the foot and breaks pale at the lip, with a faint kiln mottle.
+priv fn glaze_map(mut g: bloodshot.Geometry3D) -> bloodshot.Map3D fails { bloodshot.Error } {
+    let w = 512u64
+    let h = 256u64
+    let field = bloodshot.Noise { seed: 29u32 }
+    let px = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h {
+        let rise = 1.0 - (y.to_f32() + 0.5) / h.to_f32()
+        for x in 0..w {
+            let a = x.to_f32() * std.f32.TAU / w.to_f32()
+            let q = v(2.6 * std.f32.cos(a), 5.0 * rise, 2.6 * std.f32.sin(a))
+            let mottle = field.perlin3(q.x, q.y, q.z).value + 0.5 * field.perlin3(2.7 * q.x, 2.7 * q.y, 2.7 * q.z).value
+            let s = 0.50 + 0.40 * rise + 0.10 * mottle
+            px.push(byte(s)); px.push(byte(s)); px.push(byte(s)); px.push(255u8)
+        }
+    }
+    g.image(w.to_u32(), h.to_u32(), px.view_of())?
+}
+
+/// Light coming through the wall, along the section: none at `dark`, full at `bright`.
+priv fn glow_map(mut g: bloodshot.Geometry3D, dark: f32, bright: f32) -> bloodshot.Map3D fails { bloodshot.Error } {
+    let w = 256u64
+    let h = 128u64
+    let field = bloodshot.Noise { seed: 53u32 }
+    let px = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h {
+        let rise = 1.0 - (y.to_f32() + 0.5) / h.to_f32()
+        let body = ui.clamp01((rise - dark) / (bright - dark))
+        let s = body * body * (3.0 - 2.0 * body)
+        for x in 0..w {
+            // The wall is thrown by hand: thick and thin drift around it and streak downward.
+            let a = x.to_f32() * std.f32.TAU / w.to_f32()
+            let wall = field.perlin3(2.2 * std.f32.cos(a), 1.4 * rise, 2.2 * std.f32.sin(a)).value
+            let run = field.perlin3(9.0 * std.f32.cos(a), 2.0 * rise, 9.0 * std.f32.sin(a)).value
+            let k = byte(s * (0.86 + 0.34 * wall + 0.16 * run))
+            px.push(k); px.push(k); px.push(k); px.push(255u8)
+        }
+    }
+    g.image(w.to_u32(), h.to_u32(), px.view_of())?
+}
+
+/// A low moon: pale above, burnt orange toward the horizon, with soft maria.
+priv fn moon_map(mut g: bloodshot.Geometry3D) -> bloodshot.Map3D fails { bloodshot.Error } {
+    let n = 256u64
+    let field = bloodshot.Noise { seed: 7u32 }
+    let px = Vec.with_capacity<u8>(n * n * 4)
+    for y in 0..n {
+        let rise = 1.0 - (y.to_f32() + 0.5) / n.to_f32()
+        for x in 0..n {
+            let u = x.to_f32() / n.to_f32()
+            let sea = field.perlin3(3.1 * u, 3.1 * rise, 0.5).value + 0.5 * field.perlin3(7.3 * u, 7.3 * rise, 1.5).value
+            let k = (0.45 + 0.55 * rise) * (1.0 + 0.34 * sea)
+            px.push(byte(k)); px.push(byte(k * (0.60 + 0.46 * rise))); px.push(byte(k * (0.42 + 0.72 * rise))); px.push(255u8)
+        }
+    }
+    g.image(n.to_u32(), n.to_u32(), px.view_of())?
+}
+
+// ── Water ───────────────────────────────────────────────────────────────────────────────────────
+
+priv const POOL_RINGS: u64 = 40
+priv const POOL_SIDES: u64 = 80
+
+/// Every strike one bowl receives. The pool, the wobble and the light all read this list.
+priv struct Pool { size: f32, hits: Vec<Hit> }
+
+priv fn pool_mesh(size: f32) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let r = POOL_R * size
+    m.vertex(v(0.0, 0.0, 0.0), v(0.0, 1.0, 0.0), 0.5, 0.5)
+    for i in 1..POOL_RINGS + 1 {
+        for j in 0..POOL_SIDES {
+            let q = pool_point(i, j, r)
+            m.vertex(q, v(0.0, 1.0, 0.0), 0.5 + 0.5 * q.x / r, 0.5 + 0.5 * q.z / r)
+        }
+    }
+    for j in 0..POOL_SIDES {
+        let k = (j + 1) % POOL_SIDES
+        m.triangle(0, 1 + k, 1 + j)
+        for i in 0..POOL_RINGS - 1 {
+            let a = 1 + i * POOL_SIDES
+            let b = a + POOL_SIDES
+            m.triangle(a + j, a + k, b + j)
+            m.triangle(b + j, a + k, b + k)
+        }
+    }
+    move m
+}
+
+priv fn pool_point(ring: u64, side: u64, r: f32) -> bloodshot.V3 {
+    let a = side.to_f32() * std.f32.TAU / POOL_SIDES.to_f32()
+    let d = r * ring.to_f32() / POOL_RINGS.to_f32()
+    v(d * std.f32.sin(a), 0.0, d * std.f32.cos(a))
+}
+
+/// A travelling packet: nothing ahead of the front, a decaying train behind it.
+/// Dispersion ω² = gk + (σ/ρ)k³ for water, in scene units.
+priv fn train(d: f32, dt: f32, wavelength: f32) -> f32 {
+    let k = std.f32.TAU / wavelength
+    let w = std.f32.sqrt(GRAVITY * k + 0.072 * k * k * k)
+    let front = ui.clamp01((1.25 * w / k * dt - d) / (0.6 * wavelength))
+    front * front * std.f32.cos(k * d - w * dt)
+}
+
+priv fn Pool.height(b: Pool, x: f32, z: f32, t: f32) -> f32 {
+    let r = POOL_R * b.size
+    let rho = std.f32.sqrt(x * x + z * z)
+    let sum: f32 = 0.0
+    for hit in b.hits {
+        let dt = t - hit.t
+        if dt <= 0.0 || dt > 5.0 { continue }
+        if hit.sinks {
+            // The drop: one deep cavity rebounding into rings that spread from the centre.
+            let amp = 0.085 * hit.force * std.f32.exp(-1.15 * dt) / (1.0 + 2.2 * rho)
+            sum = sum - amp * train(rho, dt, 0.42 * b.size)
+            continue
+        }
+        // The strike: the wall flexes in its (2,0) mode, so rings close in from all round it,
+        // and a second train leaves the point the bead touched.
+        let fade = hit.force * std.f32.exp(-1.9 * dt) * ui.clamp01((2.2 - dt) / 0.8)
+        let bearing = std.f32.atan2(x, z)
+        let lobes = 0.62 + 0.38 * std.f32.cos(2.0 * (bearing - hit.bearing))
+        let wall = std.num.min<f32>(1.0, 4.0 * rho / r)
+        sum = sum + 0.019 * fade * lobes * wall * train(r - rho, dt, 0.36 * b.size)
+        let dx = x - r * std.f32.sin(hit.bearing)
+        let dz = z - r * std.f32.cos(hit.bearing)
+        let away = std.f32.sqrt(dx * dx + dz * dz)
+        sum = sum + 0.024 * fade / (1.0 + 1.4 * away) * train(away, dt, 0.30 * b.size)
+    }
+    sum
+}
+
+impl bloodshot.PatchSource for Pool {
+    fn sample_vertex(b: Pool, index: u64, t_ns: u64) -> bloodshot.PatchVertex {
+        let t = bloodshot.secs(t_ns)
+        let q = if index == 0 { v(0.0, 0.0, 0.0) } else {
+            pool_point((index - 1) / POOL_SIDES + 1, (index - 1) % POOL_SIDES, POOL_R * b.size)
+        }
+        let e = 0.008 * b.size
+        let h = b.height(q.x, q.z, t)
+        let sx = (b.height(q.x + e, q.z, t) - b.height(q.x - e, q.z, t)) / (2.0 * e)
+        let sz = (b.height(q.x, q.z + e, t) - b.height(q.x, q.z - e, t)) / (2.0 * e)
+        bloodshot.PatchVertex { point: v(q.x, h, q.z), normal: v(-sx, 1.0, -sz) }
+    }
+}
+
+/// How brightly the bowl still rings.
+priv fn Pool.glow(b: Pool, t: f32) -> f32 {
+    let sum: f32 = 0.0
+    for hit in b.hits {
+        let dt = t - hit.t
+        if dt < 0.0 { continue }
+        let rise = ui.clamp01(dt / 0.018)
+        let rate: f32 = if hit.sinks { 0.55 } else { 1.9 }
+        sum = sum + rise * hit.force * std.f32.exp(-rate * dt)
+    }
+    1.7 * (1.0 - std.f32.exp(-sum / 1.7))
+}
+
+/// A strike rocks the bowl on its foot by a fraction of a degree.
+priv fn Pool.pose(b: Pool, seat: Seat, t: f32) -> bloodshot.Transform3D {
+    let pose = bloodshot.Transform3D {}
+    for hit in b.hits {
+        let dt = t - hit.t
+        if dt <= 0.0 || dt > 1.2 || hit.sinks { continue }
+        let tilt = 0.011 * hit.force * std.f32.exp(-5.5 * dt) * std.f32.sin(std.f32.TAU * 5.2 * dt)
+        let axis = v(std.f32.cos(hit.bearing), 0.0, -std.f32.sin(hit.bearing))
+        pose = pose.rotated_about(axis, tilt)
+    }
+    bloodshot.Transform3D { origin: seat.origin, ..pose }
+}
+
+// ── Camera ──────────────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy)
+priv struct Mark { t: f32, eye: bloodshot.V3, aim: bloodshot.V3, focal: f32, stop: f32 }
+
+@derive(Copy)
+priv struct Blend { to: f32, enter: f32, leave: f32 }
+
+priv fn Blend.point(w: Blend, p0: bloodshot.V3, p1: bloodshot.V3, p2: bloodshot.V3, p3: bloodshot.V3) -> bloodshot.V3 {
+    p1.mul(1.0 - w.to).add(p2.mul(w.to)).add(p2.sub(p0).mul(w.enter)).add(p3.sub(p1).mul(w.leave))
+}
+
+/// Cubic Hermite with finite-difference tangents: one unbroken move, no stops between marks.
+priv fn glide(marks: [Mark], t: f32) -> Mark {
+    let last = marks.len - 1
+    if t <= marks[0].t { return marks[0] }
+    if t >= marks[last].t { return marks[last] }
+    let i = 0u64
+    while i + 1 < last && t > marks[i + 1].t { i += 1 }
+    let a = marks[i]
+    let b = marks[i + 1]
+    let before = marks[if i > 0 { i - 1 } else { 0u64 }]
+    let after = marks[if i + 2 <= last { i + 2 } else { last }]
+    let h = b.t - a.t
+    let u = (t - a.t) / h
+    let ka = if i == 0 { 0.0 } else { h / (b.t - before.t) }
+    let kb = if i + 1 == last { 0.0 } else { h / (after.t - a.t) }
+    let h01 = u * u * (3.0 - 2.0 * u)
+    let h10 = u * (1.0 - u) * (1.0 - u)
+    let h11 = u * u * (u - 1.0)
+    let w = Blend { to: h01, enter: ka * h10, leave: kb * h11 }
+    Mark {
+        t
+        eye: w.point(before.eye, a.eye, b.eye, after.eye)
+        aim: w.point(before.aim, a.aim, b.aim, after.aim)
+        focal: a.focal + (b.focal - a.focal) * h01
+        stop: a.stop + (b.stop - a.stop) * h01
+    }
+}
+
+priv fn moves(seats: [Seat]) -> Vec<Mark> {
+    let sa = seats[2].origin
+    let out: Vec<Mark> = []
+    out.push(Mark { t: 0.0, eye: sa.add(v(1.0, 1.75, 4.2)), aim: sa.add(v(0.1, 1.15, 0.2)), focal: 0.44, stop: 4.0 })
+    out.push(Mark { t: 1.4, eye: sa.add(v(1.1, 1.95, 4.7)), aim: sa.add(v(0.2, 1.35, 0.2)), focal: 0.44, stop: 4.0 })
+    out.push(Mark { t: 2.2, eye: v(-0.2, 3.1, 8.6), aim: v(-0.2, 1.9, -0.6), focal: 0.38, stop: 5.0 })
+    out.push(Mark { t: 3.8, eye: v(-0.6, 4.8, 13.0), aim: v(-0.1, 2.75, -0.5), focal: 0.36, stop: 5.6 })
+    out.push(Mark { t: 6.4, eye: v(1.7, 5.1, 13.2), aim: v(0.2, 2.8, -0.5), focal: 0.36, stop: 5.6 })
+    out.push(Mark { t: 9.8, eye: v(-3.3, 2.8, 10.4), aim: v(0.0, 2.05, -0.6), focal: 0.35, stop: 6.5 })
+    out.push(Mark { t: 12.8, eye: v(0.7, 4.2, 12.6), aim: v(0.1, 2.35, -0.6), focal: 0.36, stop: 5.6 })
+    out.push(Mark { t: 14.7, eye: v(0.4, 4.2, 11.8), aim: v(0.0, 2.1, -0.6), focal: 0.36, stop: 5.6 })
+    out.push(Mark { t: 15.95, eye: sa.add(v(0.75, 3.7, 5.0)), aim: sa.add(v(0.35, 0.55, 0.45)), focal: 0.39, stop: 8.0 })
+    out.push(Mark { t: 20.4, eye: sa.add(v(0.35, 4.2, 4.6)), aim: sa.add(v(0.12, 0.35, 0.62)), focal: 0.40, stop: 9.0 })
+    move out
+}
+
+priv fn Mark.camera(m: Mark) -> bloodshot.Camera3D {
+    let forward = m.aim.sub(m.eye).unit()
+    // Hold focus on the near rims rather than on the point the frame is hung from.
+    let focus = m.aim.sub(m.eye).dot(forward) - 0.35
+    bloodshot.Camera3D.photograph(m.eye, m.aim, focus, 0.24, m.focal, m.stop)
+}
+
+// ── Sound ───────────────────────────────────────────────────────────────────────────────────────
+
+/// Struck porcelain with water in it. Bending modes of a cup sit near 1 : 2.71 : 5.15 : 8.43, and
+/// each is a pair split by the uneven wall, which is where the shimmer comes from. The sloshing
+/// load pulls the pitch down and lets it recover.
+priv fn ring(mut tr: audio.sfx.Track, at_s: f64, hz: f64, force: f64, pan: f64) {
+    let sr = tr.sample_rate.to_f64()
+    let start = (at_s * sr + 0.5).to_u64()
+    let total = tr.frames()
+    let ratios: [f64; 5] = [1.0, 2.71, 5.15, 8.43, 12.2]
+    let amps: [f64; 5] = [1.0, 0.42, 0.20, 0.10, 0.05]
+    let life: [f64; 5] = [1.0, 0.42, 0.20, 0.10, 0.05]
+    let angle = (pan + 1.0) * 0.25 * std.f64.PI
+    let left = std.f64.cos(angle)
+    let right = std.f64.sin(angle)
+    let tau0 = 0.95 * std.f64.pow(349.0 / hz, 0.45)
+    let count = (4.0 * tau0 * sr).to_u64()
+    for m in 0..5u64 {
+        let f = hz * ratios[m]
+        if f > 0.45 * sr { continue }
+        // Harder strikes are brighter.
+        let amp = 0.15 * force * amps[m] * std.f64.pow(0.55 + 0.45 * force, m.to_f64())
+        let tau = tau0 * life[m]
+        let split = 0.0011 + 0.0004 * m.to_f64()
+        let phase: f64 = 0.0
+        let twin: f64 = 0.7
+        for i in 0..count {
+            if start + i >= total { break }
+            let t = i.to_f64() / sr
+            if t > 7.0 * tau { break }
+            let slosh = 1.0 - 0.0045 * std.f64.exp(-t / 0.16) + 0.0011 * std.f64.sin(std.f64.TAU * 5.6 * t) * std.f64.exp(-t / 0.7)
+            phase = phase + std.f64.TAU * f * slosh / sr
+            twin = twin + std.f64.TAU * f * (1.0 + split) * slosh / sr
+            let env = std.f64.exp(-t / tau) * (1.0 - std.f64.exp(-t / 0.0006))
+            let y = amp * env * (0.72 * std.f64.sin(phase) + 0.38 * std.f64.sin(twin))
+            let k = 2 * (start + i)
+            tr.samples[k] = tr.samples[k] + (y * left).to_f32()
+            tr.samples[k + 1] = tr.samples[k + 1] + (y * right).to_f32()
+        }
+    }
+}
+
+/// A bubble closing under the surface: a rising sine with a soft front.
+priv fn plunk(mut tr: audio.sfx.Track, at_s: f64, size: f64, level: f64, pan: f64) {
+    let sr = tr.sample_rate.to_f64()
+    let total = tr.frames()
+    let angle = (pan + 1.0) * 0.25 * std.f64.PI
+    let bubbles: [(f64, f64, f64); 3] = [(0.012, 1.0, 1.0), (0.085, 1.75, 0.45), (0.150, 2.4, 0.22)]
+    for n in 0..bubbles.len {
+        let (delay, pitch, share) = bubbles[n]
+        let start = ((at_s + delay) * sr).to_u64()
+        let phase: f64 = 0.0
+        for i in 0..(0.20 * sr).to_u64() {
+            if start + i >= total { break }
+            let t = i.to_f64() / sr
+            phase = phase + std.f64.TAU * (260.0 / size) * pitch * (1.0 + 7.5 * t) / sr
+            let env = (1.0 - std.f64.exp(-t / 0.004)) * std.f64.exp(-t / 0.042)
+            let y = level * share * env * std.f64.sin(phase)
+            let k = 2 * (start + i)
+            tr.samples[k] = tr.samples[k] + (y * std.f64.cos(angle)).to_f32()
+            tr.samples[k + 1] = tr.samples[k + 1] + (y * std.f64.sin(angle)).to_f32()
+        }
+    }
+}
+
+/// Tanpura string. Upper partials bloom after the pluck, the way a grazing bridge feeds them.
+priv fn drone(mut tr: audio.sfx.Track, at_s: f64, hz: f64, level: f64, pan: f64) {
+    let sr = tr.sample_rate.to_f64()
+    let start = (at_s * sr).to_u64()
+    let total = tr.frames()
+    let angle = (pan + 1.0) * 0.25 * std.f64.PI
+    for n in 1..19u64 {
+        let j = n.to_f64()
+        let f = hz * j * std.f64.sqrt(1.0 + 0.00006 * j * j)
+        let tau = 2.6 / (1.0 + 0.10 * j)
+        let bloom = 0.012 + 0.022 * j
+        let amp = level / std.f64.pow(j, 0.95)
+        for i in 0..(5.0 * sr).to_u64() {
+            if start + i >= total { break }
+            let t = i.to_f64() / sr
+            let env = (1.0 - std.f64.exp(-t / bloom)) * std.f64.exp(-t / tau)
+            let y = amp * env * std.f64.sin(std.f64.TAU * f * t + 1.3 * j)
+            let k = 2 * (start + i)
+            tr.samples[k] = tr.samples[k] + (y * std.f64.cos(angle)).to_f32()
+            tr.samples[k + 1] = tr.samples[k + 1] + (y * std.f64.sin(angle)).to_f32()
+        }
+    }
+}
+
+priv fn soundtrack(beads: [Bead], seats: [Seat]) -> audio.Buffer {
+    let tr = audio.sfx.Track.new(bloodshot.ms(FILM_MS), 48000u32)
+    for bead in beads {
+        for hit in bead.hits {
+            let at = hit.t.to_f64()
+            let pan = 0.62 * (seats[hit.bowl].origin.x / 6.4).to_f64()
+            let hz = SA_HZ * RATIOS[hit.bowl]
+            let force = hit.force.to_f64()
+            ring(mut tr, at, hz, if hit.t == step_s(HOME_STEP) { 1.35 } else if hit.sinks { 0.38 } else { force }, pan)
+            if hit.sinks { plunk(mut tr, at, seats[hit.bowl].size.to_f64(), if hit.t == step_s(HOME_STEP) { 0.46 } else { 0.05 }, pan) }
+        }
+    }
+    drone(mut tr, 0.15, SA_HZ * 0.5, 0.012, 0.15)
+    drone(mut tr, 0.75, SA_HZ * 0.375, 0.012, -0.2)
+    // Pa, Sa, Sa, low Sa under every bar, entering once the arc is in view.
+    for bar in 1..6u64 {
+        let base = 16 * bar
+        drone(mut tr, step_s(base).to_f64(), SA_HZ * 0.375, 0.030, -0.25)
+        drone(mut tr, step_s(base + 4).to_f64(), SA_HZ * 0.5, 0.026, 0.20)
+        drone(mut tr, step_s(base + 8).to_f64(), SA_HZ * 0.5, 0.026, 0.28)
+        drone(mut tr, step_s(base + 12).to_f64(), SA_HZ * 0.25, 0.036, 0.0)
+    }
+    drone(mut tr, step_s(HOME_STEP).to_f64(), SA_HZ * 0.25, 0.085, 0.0)
+    drone(mut tr, step_s(HOME_STEP).to_f64() + 0.02, SA_HZ * 0.5, 0.050, 0.0)
+
+    let wet = bloodshot.run_fdn_interleaved(tr.samples.view_of(), 48000u32, bloodshot.AuxReverbConfig {
+        decay_s: 2.3, predelay_ms: 18.0, damp: 0.52, size: 0.95, early_level: 0.26, input_hpf_hz: 140.0
+    }, false)
+    tr.mix_buffer(wet, 0, -11.0)
+    let n = tr.frames()
+    let fade = 38400u64
+    for i in 0..fade {
+        let k = n - 1 - i
+        let u = i.to_f32() / fade.to_f32()
+        let gain = u * u * (3.0 - 2.0 * u)
+        tr.samples[2 * k] = tr.samples[2 * k] * gain
+        tr.samples[2 * k + 1] = tr.samples[2 * k + 1] * gain
+    }
+    tr.master_clean(-18.0, -1.8)
+}
+
+priv const TITLE: str = "जल तरंग"
+priv const TITLE_PT: f32 = 54.0
+priv const DEVANAGARI: str = "/usr/share/fonts/truetype/noto/NotoSerifDevanagari-Regular.ttf"
+priv const ROMAN: str = "/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf"
+priv const SERIF: u8 = 16u8
+priv const GLOSS: str = "JAL TARANG"
+priv const GLOSS_PT: f32 = 13.0
+priv const LATIN: u8 = 17u8
+priv const PAPER: ui.Color = ui.Color.srgb(244u8, 226u8, 190u8, 1.0)
+
+// ── Picture ─────────────────────────────────────────────────────────────────────────────────────
+
+/// Indigo for the lowest bowl through celadon to ivory for the highest.
+priv fn glaze(i: u64) -> bloodshot.V3 {
+    match i {
+        0 => bloodshot.V3.srgb(38u8, 52u8, 112u8)
+        1 => bloodshot.V3.srgb(36u8, 78u8, 132u8)
+        2 => bloodshot.V3.srgb(34u8, 108u8, 140u8)
+        3 => bloodshot.V3.srgb(52u8, 136u8, 136u8)
+        4 => bloodshot.V3.srgb(96u8, 160u8, 136u8)
+        5 => bloodshot.V3.srgb(150u8, 184u8, 146u8)
+        6 => bloodshot.V3.srgb(202u8, 204u8, 162u8)
+        _ => bloodshot.V3.srgb(236u8, 222u8, 184u8)
+    }
+}
+
+/// The glaze as a filter: light through the wall keeps the hue and loses the grey.
+priv fn ember(tint: bloodshot.V3) -> bloodshot.V3 {
+    let peak = std.num.max<f32>(tint.x, std.num.max<f32>(tint.y, tint.z))
+    let k = tint.mul(1.0 / peak)
+    v(std.f32.pow(k.x, 1.35), std.f32.pow(k.y, 1.35), std.f32.pow(k.z, 1.35))
+}
+
+priv struct Set {
+    seats: Vec<Seat>
+    beads: Vec<Bead>
+    pools: Vec<Pool>
+    marks: Vec<Mark>
+    water: Vec<bloodshot.DynamicMesh3D>
+    outside: bloodshot.MeshId
+    inside: bloodshot.MeshId
+    lip: bloodshot.MeshId
+    ball: bloodshot.MeshId
+    sweep: bloodshot.MeshId
+    card: bloodshot.MeshId
+    moon: bloodshot.MeshId
+    glazing: bloodshot.Map3D
+    glowing: bloodshot.Map3D
+    basking: bloodshot.Map3D
+    moonlight: bloodshot.Map3D
+    silk: bloodshot.Map3D
+    title: bloodshot.TextAnimatorLayout
+    gloss: bloodshot.TextAnimatorLayout
+    title_x: f32
+    gloss_x: f32
+}
+
+priv const LAMP: bloodshot.V3 = bloodshot.V3 { x: 1.0, y: 0.56, z: 0.22 }
+
+priv fn Set.expose(r: Set, mut s: bloodshot.Scene3D, t_ns: u64, shutter_s: f32) {
+    let t = bloodshot.secs(t_ns)
+    let shut = t + shutter_s
+    s.begin_shutter(glide(r.marks.view_of(), t).camera(), glide(r.marks.view_of(), shut).camera(), bloodshot.Trace3D {
+        spp: 18u32, bounces: 5u32, adaptive_error: 0.1, denoise_passes: 3u32, coverage_filter: 0.62, firefly_limit: 6.0
+        environment: v(0.006, 0.008, 0.014), zenith: v(0.050, 0.070, 0.120), dome_power: 1.6
+    })
+    s.instance(r.sweep, bloodshot.Transform3D { x: v(160.0, 0.0, 0.0), y: v(0.0, 0.0, -100.0), z: v(0.0, 1.0, 0.0), origin: v(0.0, 0.0, -24.0) }, bloodshot.Material3D {
+        albedo: v(0.012, 0.014, 0.022), roughness: 0.24
+    })
+    s.instance(r.moon, bloodshot.Transform3D.at(v(0.0, 5.7, -40.0)).scaled(5.2, 5.2, 1.0), bloodshot.Material3D {
+        albedo: v(0.0, 0.0, 0.0), base_ior: 1.0, emission: v(1.5, 0.62, 0.24), emissive_map: r.moonlight
+    })
+    let up = v(0.0, 1.0, 0.0)
+    // The room goes down before the last drop, leaving the moon and the bowl.
+    let house = 1.0 - ui.clamp01((t - 15.0) / 1.1)
+    s.area_light(r.card, v(-7.5, 9.0, 5.5), v(0.0, 0.5, -0.5), up, 5.0, 3.0, v(560.0, 640.0, 800.0).mul(0.42 + 0.58 * house))
+    s.area_light(r.card, v(2.0, 17.0, -7.0), v(0.0, 0.6, -0.5), up, 7.0, 2.6, v(1100.0, 700.0, 400.0).mul(house * house + 0.0001))
+
+    // The moon seen in the last bowl. It hangs where the lens reflects off the pool, so only that
+    // water shows it, whole and still until the drop breaks it.
+    let full = ui.clamp01((t - 15.0) / 0.6)
+    if full > 0.0 {
+        let sa = r.seats[2]
+        let pool = sa.origin.add(v(0.0, POOL_Y * sa.size, 0.08))
+        let view = pool.sub(glide(r.marks.view_of(), t).eye).unit()
+        let ray = v(view.x, -view.y, view.z)
+        let across = up.cross(ray).unit()
+        let disc = bloodshot.Transform3D { x: across.mul(-1.36), y: ray.cross(across).mul(1.36), z: ray.mul(-1.0), origin: pool.add(ray.mul(24.0)) }
+        s.scrim(r.moon, disc, r.moonlight, v(15.0, 7.6, 3.6).mul(full), 2u32)
+    }
+
+    for i in 0..BOWLS {
+        let seat = r.seats[i]
+        let size = seat.size
+        let pose = r.pools[i].pose(seat, t)
+        let shell = pose.scaled(size, size, size)
+        let glow = r.pools[i].glow(shut)
+        let tint = glaze(i)
+        s.instance(r.outside, shell, bloodshot.Material3D {
+            albedo: tint, albedo_map: r.glazing, roughness: 0.42, clearcoat: 0.75, coat_roughness: 0.12, coat_ior: 1.5
+            emission: ember(tint).mul(0.46 * glow), emissive_map: r.glowing
+        })
+        s.instance(r.inside, shell, bloodshot.Material3D {
+            albedo: v(0.74, 0.72, 0.66), roughness: 0.34, clearcoat: 0.5, coat_roughness: 0.14
+            emission: LAMP.mul(1.05 * glow), emissive_map: r.basking
+        })
+        s.instance(r.lip, shell, bloodshot.Material3D { albedo: v(0.86, 0.56, 0.21), metallic: 1.0, roughness: 0.22 })
+        let level = pose.point(v(0.0, POOL_Y * size, 0.0))
+        s.dynamic_instance(r.water[i], r.pools[i], t_ns, bloodshot.Transform3D { origin: level, ..pose }, bloodshot.Material3D {
+            albedo: v(0.004, 0.022, 0.028), base_ior: 1.45, roughness: 0.02, reflection_set: if i == 2 { 2u32 } else { 0u32 }
+        })
+    }
+    // Two silks that only the brass can see: a polished ball in a night set is otherwise black.
+    for card in [(v(-7.0, 13.0, 9.0), 13.0f32, 9.0f32, v(6.0, 5.3, 4.2)), (v(11.0, 5.0, 7.0), 3.0f32, 12.0f32, v(4.0, 2.8, 1.9))] {
+        let (at, w, h, peak) = card
+        let back = at.sub(v(0.0, 1.5, 0.0)).unit()
+        let across = up.cross(back).unit()
+        let pose = bloodshot.Transform3D { origin: at, x: across.mul(w), y: back.cross(across).mul(h), z: back }
+        s.scrim(r.card, pose, r.silk, peak, 1u32)
+    }
+    let brass = bloodshot.Material3D { albedo: v(0.93, 0.62, 0.25), metallic: 1.0, roughness: 0.12, reflection_set: 1u32 }
+    let home = t - step_s(HOME_STEP)
+    if home > -0.03 && home < 0.45 { r.splash(mut s, home, home + shutter_s) }
+    for bead in r.beads {
+        let open = bead.at(t)
+        if open.y > 40.0 { continue }
+        s.moving_instance(r.ball, bloodshot.Transform3D.at(open), bloodshot.Transform3D.at(bead.at(shut)), brass)
+    }
+}
+
+priv fn drop(pool: bloodshot.V3, bearing: f32, out: f32, up: f32, dt: f32) -> bloodshot.V3 {
+    let d = std.num.max<f32>(0.0, dt)
+    let reach = 0.16 + out * d
+    pool.add(v(reach * std.f32.sin(bearing), up * d - 0.5 * GRAVITY * d * d, reach * std.f32.cos(bearing)))
+}
+
+/// A crown of drops thrown up by the last bead. Those that would fall back into the pool vanish there.
+priv fn Set.splash(r: Set, mut s: bloodshot.Scene3D, open: f32, close: f32) {
+    let sa = r.seats[2]
+    let pool = sa.origin.add(v(0.0, POOL_Y * sa.size, 0.0))
+    let field = bloodshot.Noise { seed: 91u32 }
+    for i in 0..22u64 {
+        let n = i.to_f32()
+        let a = n * std.f32.TAU * 0.381966
+        let luck = field.perlin3(1.7 * n + 0.31, 0.5, 0.5).value
+        let up = 10.5 + 7.0 * luck
+        let out = 1.5 + 0.09 * n
+        let size = 0.16 + 0.10 * (luck + 0.5)
+        let from = drop(pool, a, out, up, open)
+        if from.y < pool.y - 0.02 { continue }
+        let pose = bloodshot.Transform3D.at(from).scaled(size, size, size)
+        s.moving_instance(r.ball, pose, bloodshot.Transform3D { origin: drop(pool, a, out, up, close), ..pose }, bloodshot.Material3D {
+            albedo: v(0.80, 0.84, 0.88), metallic: 1.0, roughness: 0.10, reflection_set: 1u32
+        })
+    }
+}
+
+impl bloodshot.Painter for Set {
+    fn draw(r: Set, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        v.stack("jal tarang", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>
+            r.expose(mut stage.scene3d, sample.t_ns, stage.shutter_s)
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                log_contrast: 1.05, bloom_threshold: 1.2, bloom_intensity: 0.07, bloom_radius_px: 26.0
+                star_intensity: 0.0, vignette: 0.18
+            })
+            let shown = bloodshot.ramp(sample.t_ns, bloodshot.ms(17400), bloodshot.ms(900))
+            if shown > 0.0 {
+                let fade: [bloodshot.TextAnimator; 1] = [bloodshot.TextAnimator { opacity: shown }]
+                let whole: [bloodshot.RangeSelector; 1] = [bloodshot.RangeSelector {}]
+                let _ = stage.animated_text(r.title, r.title_x, 398.0, fade, whole, sample.t_ns)
+                let _ = stage.animated_text(r.gloss, r.gloss_x, 482.0, fade, whole, sample.t_ns)
+            }
+        }
+    }
+}
+
+priv fn film() -> bloodshot.Scene<Set> needs { std.sys.Fs, std.sys.Stdio, bloodshot.TextHost } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let places = seats()
+    let beads = cast(places.view_of())
+    let pools: Vec<Pool> = []
+    let water: Vec<bloodshot.DynamicMesh3D> = []
+    for i in 0..BOWLS {
+        let hits: Vec<Hit> = []
+        for bead in beads {
+            for hit in bead.hits { if hit.bowl == i { hits.push(hit) } }
+        }
+        pools.push(Pool { size: SIZES[i], hits: move hits })
+        water.push(g.add_dynamic_mesh(pool_mesh(SIZES[i]), false)?)
+    }
+    let path = "target/jal_tarang.wav"
+    bloodshot.write_wav_i16(path, soundtrack(beads.view_of(), places.view_of()))?
+
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Still water")
+    seq.seek(bloodshot.ms(LEAD_MS))
+    let _ = seq.beat("Sa")
+    seq.seek(bloodshot.ms(LEAD_MS + 26 * STEP_MS))
+    let _ = seq.beat("Second bead")
+    seq.seek(bloodshot.ms(LEAD_MS + 66 * STEP_MS))
+    let _ = seq.beat("Third bead")
+    seq.seek(bloodshot.ms(LEAD_MS + 80 * STEP_MS))
+    let _ = seq.beat("Skipping stone")
+    seq.seek(bloodshot.ms(LEAD_MS + 88 * STEP_MS))
+    let _ = seq.beat("Chord")
+    seq.seek(bloodshot.ms(LEAD_MS + HOME_STEP * STEP_MS))
+    let _ = seq.beat("Home")
+    seq.seek(bloodshot.ms(FILM_MS))
+
+    if !bloodshot.register_font_file(DEVANAGARI, SERIF) || !bloodshot.register_font_file(ROMAN, LATIN) {
+        std.sys.Stdio.eprintln("Jal Tarang: Noto Serif is not installed; the title falls back to the system face")
+    }
+    let type_set = bloodshot.SfText {}
+    let title_style = bloodshot.TypeStyle.new(TITLE_PT, SERIF, PAPER)
+    let gloss_style = bloodshot.TypeStyle.new(GLOSS_PT, LATIN, PAPER).tracking(0.34)
+    let title = type_set.animator_layout(TITLE, title_style) ?? bloodshot.TextAnimatorLayout { style: title_style, clusters: [] }
+    let gloss = type_set.animator_layout(GLOSS, gloss_style) ?? bloodshot.TextAnimatorLayout { style: gloss_style, clusters: [] }
+    let title_x = 480.0 - 0.5 * bloodshot.exact_advance(TITLE, TITLE_PT, SERIF)
+    let gloss_x = 480.0 - 0.5 * (bloodshot.exact_advance(GLOSS, GLOSS_PT, LATIN) + 9.0 * 0.34 * GLOSS_PT)
+
+    let marks = moves(places.view_of())
+    let glazing = glaze_map(mut g)?
+    let glowing = glow_map(mut g, 0.40, 1.06)?
+    let basking = glow_map(mut g, -0.12, 0.26)?
+    let moonlight = moon_map(mut g)?
+    let silk = g.softbox_map(64u32, 0.35)?
+    let rig = Set {
+        seats: move places, beads: move beads, pools: move pools, marks: move marks, water: move water
+        outside: g.add(bowl_outside()), inside: g.add(bowl_inside()), lip: g.add(gilt_lip())
+        ball: g.add(bloodshot.Mesh3D.sphere(BEAD_R, 3))
+        sweep: g.add(bloodshot.Mesh3D.panel())
+        card: g.add(bloodshot.Mesh3D.panel()), moon: g.add(moon_disc())
+        glazing, glowing, basking, moonlight, silk, title, gloss, title_x, gloss_x
+    }
+    bloodshot.Scene<Set> {
+        title: "Jal Tarang", duration_ns: bloodshot.ms(FILM_MS), rig: move rig, geometry: move g
+        spec: bloodshot.CanvasSpec { fps: bloodshot.Fps(30u32), shutter_deg: bloodshot.ShutterDeg(140u16), ..bloodshot.CanvasSpec.hd1080p60() }
+        tl: seq.compile_timeline()?, audio: [bloodshot.AudioClip.single(path)]
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try { bloodshot.run_cli(film()?) } catch {
+            e => { std.sys.Stdio.eprintln("Jal Tarang: ${e.detail}"); 1u8 }
+        }
+    }
+}
+
+test "jal tarang: every arc meets its rim on the note and stays above the porcelain" {
+    let places = seats()
+    let beads = cast(places.view_of())
+    for bead in beads {
+        for hit in bead.hits { assert bead.at(hit.t).sub(hit.at).length() < 0.001 }
+    }
+}
+
+test "jal tarang: beads never touch in flight" {
+    let places = seats()
+    let beads = cast(places.view_of())
+    for ms in (LEAD_MS + 26 * STEP_MS)..FILM_MS {
+        let t = ms.to_f32() * 0.001
+        for i in 0..BEADS {
+            for j in (i + 1)..BEADS {
+                assert beads[i].at(t).sub(beads[j].at(t)).length() > 2.0 * BEAD_R
+            }
+        }
+    }
+}

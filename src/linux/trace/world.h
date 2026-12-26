@@ -53,6 +53,8 @@ typedef struct {
   Mesh *meshes;
   bool deform,grooms;
   uint64_t version,prefix;
+  float *stream; // posed copy of the Blood vertices for DynamicMesh3D
+  uint64_t stream_cap;
 } Bank;
 typedef struct Facet Facet;
 typedef struct {
@@ -113,8 +115,10 @@ typedef struct {
 typedef struct {
   const float *data;
   uint64_t n;
-  uint32_t mesh;
+  uint32_t mesh; // or PatchMultiTag: data is a record stream
 } Patch;
+// Mirrors PATCH_MULTI_* and DYN_MESH_MAX_PER_FRAME in src/geometry/mesh/patch3d.blood.
+enum : uint32_t { PatchMultiTag=0xFFFFFFFEu, PatchMultiMagic=0x424D4431u, PatchMultiMax=256u };
 
 typedef struct {
   Bank bank;
